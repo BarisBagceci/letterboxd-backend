@@ -83,9 +83,11 @@ async def login(body: LoginRequest, background_tasks: BackgroundTasks):
         )
 
     profile = _load_profile_from_db(username)
-    if profile is None:
+    needs_scrape = profile is None or len(profile["watched_films"]) == 0
+    if needs_scrape:
         with _jobs_lock:
-            if username not in _jobs:
+            already_running = _jobs.get(username) == "pending"
+            if not already_running:
                 _jobs[username] = "pending"
                 background_tasks.add_task(_scrape_job, username)
         status = "pending"

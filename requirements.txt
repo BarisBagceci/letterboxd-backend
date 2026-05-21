@@ -6,3 +6,4 @@ cloudscraper
 beautifulsoup4
 scikit-learn
 numpy
+psycopg2-binary

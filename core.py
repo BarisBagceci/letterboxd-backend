@@ -1,9 +1,10 @@
 import json
-import pathlib
+import os
 import re
-import sqlite3
 import time
 import numpy as np
+import psycopg2
+import psycopg2.extras
 import requests
 import cloudscraper
 from bs4 import BeautifulSoup
@@ -12,71 +13,84 @@ from sklearn.metrics.pairwise import cosine_similarity as sklearn_cosine
 
 TMDB_API_KEY = "ed411bd2b152a42e2a9fb10fab4ed454"
 TMDB_BASE_URL = "https://api.themoviedb.org/3"
-DB_PATH = pathlib.Path(__file__).resolve().parent / "letterboxd_cache.db"
+DATABASE_URL  = os.environ["DATABASE_URL"]
 
 # =====================================================================
 # 0. VERİTABANI KATMANI
 # =====================================================================
 
 def _db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
+    conn = psycopg2.connect(DATABASE_URL)
+    conn.cursor_factory = psycopg2.extras.RealDictCursor
     return conn
 
 
 def init_db():
     conn = _db()
-    conn.executescript("""
-        CREATE TABLE IF NOT EXISTS films (
-            id               INTEGER PRIMARY KEY AUTOINCREMENT,
-            letterboxd_title TEXT UNIQUE NOT NULL,
-            tmdb_title       TEXT,
-            media_type       TEXT,
-            genres           TEXT DEFAULT '[]',
-            keywords         TEXT DEFAULT '[]',
-            directors        TEXT DEFAULT '[]',
-            cast             TEXT DEFAULT '[]',
-            fetched_at       TEXT DEFAULT (datetime('now'))
-        );
-        CREATE TABLE IF NOT EXISTS users (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            username    TEXT UNIQUE NOT NULL,
-            last_synced TEXT DEFAULT (datetime('now'))
-        );
-        CREATE TABLE IF NOT EXISTS user_watched_films (
-            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            film_id INTEGER NOT NULL REFERENCES films(id) ON DELETE CASCADE,
-            rating  REAL,
-            PRIMARY KEY (user_id, film_id)
-        );
-        CREATE TABLE IF NOT EXISTS user_liked_films (
-            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            film_id INTEGER NOT NULL REFERENCES films(id) ON DELETE CASCADE,
-            PRIMARY KEY (user_id, film_id)
-        );
-        CREATE TABLE IF NOT EXISTS user_match_scores (
-            user_a_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            user_b_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            score       REAL NOT NULL,
-            computed_at TEXT DEFAULT (datetime('now')),
-            PRIMARY KEY (user_a_id, user_b_id),
-            CHECK (user_a_id < user_b_id)
-        );
-        CREATE TABLE IF NOT EXISTS user_decisions (
-            user_id        INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            target_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            decision       TEXT NOT NULL CHECK (decision IN ('accept', 'reject')),
-            decided_at     TEXT DEFAULT (datetime('now')),
-            PRIMARY KEY (user_id, target_user_id)
-        );
-    """)
+    with conn.cursor() as cur:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS films (
+                id               SERIAL PRIMARY KEY,
+                letterboxd_title TEXT UNIQUE NOT NULL,
+                tmdb_title       TEXT,
+                media_type       TEXT,
+                genres           TEXT DEFAULT '[]',
+                keywords         TEXT DEFAULT '[]',
+                directors        TEXT DEFAULT '[]',
+                cast             TEXT DEFAULT '[]',
+                fetched_at       TIMESTAMP DEFAULT NOW()
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id          SERIAL PRIMARY KEY,
+                username    TEXT UNIQUE NOT NULL,
+                last_synced TIMESTAMP DEFAULT NOW()
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS user_watched_films (
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                film_id INTEGER NOT NULL REFERENCES films(id) ON DELETE CASCADE,
+                rating  REAL,
+                PRIMARY KEY (user_id, film_id)
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS user_liked_films (
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                film_id INTEGER NOT NULL REFERENCES films(id) ON DELETE CASCADE,
+                PRIMARY KEY (user_id, film_id)
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS user_match_scores (
+                user_a_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                user_b_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                score       REAL NOT NULL,
+                computed_at TIMESTAMP DEFAULT NOW(),
+                PRIMARY KEY (user_a_id, user_b_id),
+                CHECK (user_a_id < user_b_id)
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS user_decisions (
+                user_id        INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                target_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                decision       TEXT NOT NULL CHECK (decision IN ('accept', 'reject')),
+                decided_at     TIMESTAMP DEFAULT NOW(),
+                PRIMARY KEY (user_id, target_user_id)
+            )
+        """)
+    conn.commit()
     conn.close()
 
 
 def _db_get_film(letterboxd_title):
     conn = _db()
-    row = conn.execute("SELECT * FROM films WHERE letterboxd_title = ?", (letterboxd_title,)).fetchone()
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM films WHERE letterboxd_title = %s", (letterboxd_title,))
+        row = cur.fetchone()
     conn.close()
     if row is None or row["tmdb_title"] is None:
         return None
@@ -92,56 +106,69 @@ def _db_get_film(letterboxd_title):
 
 def _db_save_film(letterboxd_title, data):
     conn = _db()
-    conn.execute("""
-        INSERT INTO films (letterboxd_title, tmdb_title, media_type, genres, keywords, directors, cast)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(letterboxd_title) DO UPDATE SET
-            tmdb_title = excluded.tmdb_title, media_type = excluded.media_type,
-            genres = excluded.genres, keywords = excluded.keywords,
-            directors = excluded.directors, cast = excluded.cast,
-            fetched_at = datetime('now')
-    """, (
-        letterboxd_title, data["title"], data["type"].lower(),
-        json.dumps(data["genres"]), json.dumps(data["keywords"]),
-        json.dumps(data["directors"]), json.dumps(data["cast"]),
-    ))
+    with conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO films (letterboxd_title, tmdb_title, media_type, genres, keywords, directors, cast)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (letterboxd_title) DO UPDATE SET
+                tmdb_title = EXCLUDED.tmdb_title,
+                media_type = EXCLUDED.media_type,
+                genres     = EXCLUDED.genres,
+                keywords   = EXCLUDED.keywords,
+                directors  = EXCLUDED.directors,
+                cast       = EXCLUDED.cast,
+                fetched_at = NOW()
+        """, (
+            letterboxd_title, data["title"], data["type"].lower(),
+            json.dumps(data["genres"]), json.dumps(data["keywords"]),
+            json.dumps(data["directors"]), json.dumps(data["cast"]),
+        ))
     conn.commit()
     conn.close()
 
 
-def _db_ensure_film_row(conn, letterboxd_title):
-    conn.execute("INSERT OR IGNORE INTO films (letterboxd_title) VALUES (?)", (letterboxd_title,))
-    return conn.execute("SELECT id FROM films WHERE letterboxd_title = ?", (letterboxd_title,)).fetchone()["id"]
+def _db_ensure_film_row(cur, letterboxd_title):
+    cur.execute(
+        "INSERT INTO films (letterboxd_title) VALUES (%s) ON CONFLICT (letterboxd_title) DO NOTHING",
+        (letterboxd_title,),
+    )
+    cur.execute("SELECT id FROM films WHERE letterboxd_title = %s", (letterboxd_title,))
+    return cur.fetchone()["id"]
 
 
 def _db_save_score(id_a, id_b, score):
     a, b = (id_a, id_b) if id_a < id_b else (id_b, id_a)
     conn = _db()
-    conn.execute("""
-        INSERT INTO user_match_scores (user_a_id, user_b_id, score)
-        VALUES (?, ?, ?)
-        ON CONFLICT(user_a_id, user_b_id) DO UPDATE SET
-            score = excluded.score, computed_at = datetime('now')
-    """, (a, b, score))
+    with conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO user_match_scores (user_a_id, user_b_id, score)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (user_a_id, user_b_id) DO UPDATE SET
+                score = EXCLUDED.score, computed_at = NOW()
+        """, (a, b, score))
     conn.commit()
     conn.close()
 
 
 def _load_profile_from_db(username):
     conn = _db()
-    user_row = conn.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
-    if user_row is None:
-        conn.close()
-        return None
-    user_id = user_row["id"]
-    liked_rows = conn.execute("""
-        SELECT f.letterboxd_title FROM user_liked_films ul
-        JOIN films f ON f.id = ul.film_id WHERE ul.user_id = ?
-    """, (user_id,)).fetchall()
-    watched_rows = conn.execute("""
-        SELECT f.letterboxd_title, f.genres, f.keywords, f.directors, f.cast, uw.rating
-        FROM user_watched_films uw JOIN films f ON f.id = uw.film_id WHERE uw.user_id = ?
-    """, (user_id,)).fetchall()
+    with conn.cursor() as cur:
+        cur.execute("SELECT id FROM users WHERE username = %s", (username,))
+        user_row = cur.fetchone()
+        if user_row is None:
+            conn.close()
+            return None
+        user_id = user_row["id"]
+        cur.execute("""
+            SELECT f.letterboxd_title FROM user_liked_films ul
+            JOIN films f ON f.id = ul.film_id WHERE ul.user_id = %s
+        """, (user_id,))
+        liked_rows = cur.fetchall()
+        cur.execute("""
+            SELECT f.letterboxd_title, f.genres, f.keywords, f.directors, f.cast, uw.rating
+            FROM user_watched_films uw JOIN films f ON f.id = uw.film_id WHERE uw.user_id = %s
+        """, (user_id,))
+        watched_rows = cur.fetchall()
     conn.close()
     return {
         "username":      username,
@@ -163,27 +190,36 @@ def _load_profile_from_db(username):
 def _save_profile_to_db(profile):
     conn = _db()
     username = profile["username"]
-    conn.execute("""
-        INSERT INTO users (username, last_synced) VALUES (?, datetime('now'))
-        ON CONFLICT(username) DO UPDATE SET last_synced = datetime('now')
-    """, (username,))
-    user_id = conn.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()["id"]
-    conn.execute("DELETE FROM user_watched_films WHERE user_id = ?", (user_id,))
-    conn.execute("DELETE FROM user_liked_films    WHERE user_id = ?", (user_id,))
-    for movie in profile["watched_films"]:
-        film_id = _db_ensure_film_row(conn, movie["title"])
-        if movie["genres"] or movie["directors"] or movie["cast"]:
-            conn.execute("UPDATE films SET genres=?, keywords=?, directors=?, cast=? WHERE id=?", (
-                json.dumps(movie["genres"]), json.dumps(movie["keywords"]),
-                json.dumps(movie["directors"]), json.dumps(movie["cast"]), film_id,
-            ))
-        conn.execute(
-            "INSERT OR REPLACE INTO user_watched_films (user_id, film_id, rating) VALUES (?,?,?)",
-            (user_id, film_id, movie["rating"]),
-        )
-    for title in profile["liked_films"]:
-        film_id = _db_ensure_film_row(conn, title)
-        conn.execute("INSERT OR IGNORE INTO user_liked_films (user_id, film_id) VALUES (?,?)", (user_id, film_id))
+    with conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO users (username, last_synced) VALUES (%s, NOW())
+            ON CONFLICT (username) DO UPDATE SET last_synced = NOW()
+        """, (username,))
+        cur.execute("SELECT id FROM users WHERE username = %s", (username,))
+        user_id = cur.fetchone()["id"]
+        cur.execute("DELETE FROM user_watched_films WHERE user_id = %s", (user_id,))
+        cur.execute("DELETE FROM user_liked_films    WHERE user_id = %s", (user_id,))
+        for movie in profile["watched_films"]:
+            film_id = _db_ensure_film_row(cur, movie["title"])
+            if movie["genres"] or movie["directors"] or movie["cast"]:
+                cur.execute(
+                    "UPDATE films SET genres=%s, keywords=%s, directors=%s, cast=%s WHERE id=%s",
+                    (
+                        json.dumps(movie["genres"]), json.dumps(movie["keywords"]),
+                        json.dumps(movie["directors"]), json.dumps(movie["cast"]), film_id,
+                    ),
+                )
+            cur.execute(
+                "INSERT INTO user_watched_films (user_id, film_id, rating) VALUES (%s, %s, %s) "
+                "ON CONFLICT (user_id, film_id) DO UPDATE SET rating = EXCLUDED.rating",
+                (user_id, film_id, movie["rating"]),
+            )
+        for title in profile["liked_films"]:
+            film_id = _db_ensure_film_row(cur, title)
+            cur.execute(
+                "INSERT INTO user_liked_films (user_id, film_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                (user_id, film_id),
+            )
     conn.commit()
     conn.close()
 
@@ -475,12 +511,15 @@ def calculate_match_score(profile_a, profile_b):
 
 def _compute_user_scores(username):
     conn = _db()
-    user_row = conn.execute("SELECT id FROM users WHERE username=?", (username,)).fetchone()
-    if user_row is None:
-        conn.close()
-        return
-    user_id = user_row["id"]
-    others = conn.execute("SELECT id, username FROM users WHERE id != ?", (user_id,)).fetchall()
+    with conn.cursor() as cur:
+        cur.execute("SELECT id FROM users WHERE username = %s", (username,))
+        user_row = cur.fetchone()
+        if user_row is None:
+            conn.close()
+            return
+        user_id = user_row["id"]
+        cur.execute("SELECT id, username FROM users WHERE id != %s", (user_id,))
+        others = cur.fetchall()
     conn.close()
     if not others:
         return
@@ -496,7 +535,9 @@ def _compute_user_scores(username):
 
 def compute_all_missing_scores():
     conn = _db()
-    users = conn.execute("SELECT id, username FROM users").fetchall()
+    with conn.cursor() as cur:
+        cur.execute("SELECT id, username FROM users")
+        users = cur.fetchall()
     conn.close()
     if len(users) < 2:
         return
@@ -505,9 +546,12 @@ def compute_all_missing_scores():
             a, b = users[i], users[j]
             a_id, b_id = (a["id"], b["id"]) if a["id"] < b["id"] else (b["id"], a["id"])
             conn = _db()
-            exists = conn.execute(
-                "SELECT 1 FROM user_match_scores WHERE user_a_id=? AND user_b_id=?", (a_id, b_id)
-            ).fetchone()
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT 1 FROM user_match_scores WHERE user_a_id = %s AND user_b_id = %s",
+                    (a_id, b_id),
+                )
+                exists = cur.fetchone()
             conn.close()
             if exists:
                 continue
@@ -555,33 +599,53 @@ def _delta_sync(username, profile_db):
         return profile_db
     tmdb_cache = {title: get_tmdb_movie_data(title) for title in new_watched}
     conn = _db()
-    user_id = conn.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()["id"]
-    for title, rating in new_watched.items():
-        tmdb = tmdb_cache.get(title)
-        film_id = _db_ensure_film_row(conn, title)
-        if tmdb:
-            conn.execute("UPDATE films SET genres=?, keywords=?, directors=?, cast=? WHERE id=?", (
-                json.dumps(tmdb["genres"]), json.dumps(tmdb["keywords"]),
-                json.dumps(tmdb["directors"]), json.dumps(tmdb["cast"]), film_id,
-            ))
-        conn.execute("INSERT OR REPLACE INTO user_watched_films (user_id, film_id, rating) VALUES (?,?,?)",
-                     (user_id, film_id, rating))
-    for title, rating in changed_ratings.items():
-        film_id = conn.execute("SELECT id FROM films WHERE letterboxd_title=?", (title,)).fetchone()["id"]
-        conn.execute("UPDATE user_watched_films SET rating=? WHERE user_id=? AND film_id=?",
-                     (rating, user_id, film_id))
-    for title in removed_watched:
-        row = conn.execute("SELECT id FROM films WHERE letterboxd_title=?", (title,)).fetchone()
-        if row:
-            conn.execute("DELETE FROM user_watched_films WHERE user_id=? AND film_id=?", (user_id, row["id"]))
-    for title in new_liked:
-        film_id = _db_ensure_film_row(conn, title)
-        conn.execute("INSERT OR IGNORE INTO user_liked_films (user_id, film_id) VALUES (?,?)", (user_id, film_id))
-    for title in removed_liked:
-        row = conn.execute("SELECT id FROM films WHERE letterboxd_title=?", (title,)).fetchone()
-        if row:
-            conn.execute("DELETE FROM user_liked_films WHERE user_id=? AND film_id=?", (user_id, row["id"]))
-    conn.execute("UPDATE users SET last_synced=datetime('now') WHERE id=?", (user_id,))
+    with conn.cursor() as cur:
+        cur.execute("SELECT id FROM users WHERE username = %s", (username,))
+        user_id = cur.fetchone()["id"]
+        for title, rating in new_watched.items():
+            tmdb = tmdb_cache.get(title)
+            film_id = _db_ensure_film_row(cur, title)
+            if tmdb:
+                cur.execute(
+                    "UPDATE films SET genres=%s, keywords=%s, directors=%s, cast=%s WHERE id=%s",
+                    (json.dumps(tmdb["genres"]), json.dumps(tmdb["keywords"]),
+                     json.dumps(tmdb["directors"]), json.dumps(tmdb["cast"]), film_id),
+                )
+            cur.execute(
+                "INSERT INTO user_watched_films (user_id, film_id, rating) VALUES (%s, %s, %s) "
+                "ON CONFLICT (user_id, film_id) DO UPDATE SET rating = EXCLUDED.rating",
+                (user_id, film_id, rating),
+            )
+        for title, rating in changed_ratings.items():
+            cur.execute("SELECT id FROM films WHERE letterboxd_title = %s", (title,))
+            film_id = cur.fetchone()["id"]
+            cur.execute(
+                "UPDATE user_watched_films SET rating = %s WHERE user_id = %s AND film_id = %s",
+                (rating, user_id, film_id),
+            )
+        for title in removed_watched:
+            cur.execute("SELECT id FROM films WHERE letterboxd_title = %s", (title,))
+            row = cur.fetchone()
+            if row:
+                cur.execute(
+                    "DELETE FROM user_watched_films WHERE user_id = %s AND film_id = %s",
+                    (user_id, row["id"]),
+                )
+        for title in new_liked:
+            film_id = _db_ensure_film_row(cur, title)
+            cur.execute(
+                "INSERT INTO user_liked_films (user_id, film_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                (user_id, film_id),
+            )
+        for title in removed_liked:
+            cur.execute("SELECT id FROM films WHERE letterboxd_title = %s", (title,))
+            row = cur.fetchone()
+            if row:
+                cur.execute(
+                    "DELETE FROM user_liked_films WHERE user_id = %s AND film_id = %s",
+                    (user_id, row["id"]),
+                )
+        cur.execute("UPDATE users SET last_synced = NOW() WHERE id = %s", (user_id,))
     conn.commit()
     conn.close()
     _compute_user_scores(username)
@@ -597,74 +661,87 @@ def get_user_profile(username, force_refresh=False):
 
 def get_match_queue(username, limit=100):
     conn = _db()
-    user_row = conn.execute("SELECT id FROM users WHERE username=?", (username,)).fetchone()
-    if user_row is None:
-        conn.close()
-        return []
-    user_id = user_row["id"]
-    rows = conn.execute("""
-        SELECT
-            CASE WHEN s.user_a_id = :uid THEN s.user_b_id ELSE s.user_a_id END AS other_id,
-            s.score,
-            u.username AS other_username
-        FROM user_match_scores s
-        JOIN users u ON u.id = CASE WHEN s.user_a_id = :uid THEN s.user_b_id ELSE s.user_a_id END
-        WHERE (s.user_a_id = :uid OR s.user_b_id = :uid)
-          AND NOT EXISTS (
-              SELECT 1 FROM user_decisions d
-              WHERE d.user_id = :uid
-                AND d.target_user_id = (
-                    CASE WHEN s.user_a_id = :uid THEN s.user_b_id ELSE s.user_a_id END
-                )
-          )
-        ORDER BY s.score DESC LIMIT :lim
-    """, {"uid": user_id, "lim": limit}).fetchall()
+    with conn.cursor() as cur:
+        cur.execute("SELECT id FROM users WHERE username = %s", (username,))
+        user_row = cur.fetchone()
+        if user_row is None:
+            conn.close()
+            return []
+        user_id = user_row["id"]
+        cur.execute("""
+            SELECT
+                CASE WHEN s.user_a_id = %(uid)s THEN s.user_b_id ELSE s.user_a_id END AS other_id,
+                s.score,
+                u.username AS other_username
+            FROM user_match_scores s
+            JOIN users u ON u.id = CASE WHEN s.user_a_id = %(uid)s THEN s.user_b_id ELSE s.user_a_id END
+            WHERE (s.user_a_id = %(uid)s OR s.user_b_id = %(uid)s)
+              AND NOT EXISTS (
+                  SELECT 1 FROM user_decisions d
+                  WHERE d.user_id = %(uid)s
+                    AND d.target_user_id = (
+                        CASE WHEN s.user_a_id = %(uid)s THEN s.user_b_id ELSE s.user_a_id END
+                    )
+              )
+            ORDER BY s.score DESC LIMIT %(lim)s
+        """, {"uid": user_id, "lim": limit})
+        rows = cur.fetchall()
     conn.close()
     return [{"username": r["other_username"], "score": r["score"]} for r in rows]
 
 
 def record_decision(username, target_username, decision):
     conn = _db()
-    user_row   = conn.execute("SELECT id FROM users WHERE username=?", (username,)).fetchone()
-    target_row = conn.execute("SELECT id FROM users WHERE username=?", (target_username,)).fetchone()
-    if user_row is None or target_row is None:
-        conn.close()
-        return {"mutual_match": False, "error": "Kullanici bulunamadi"}
-    user_id, target_id = user_row["id"], target_row["id"]
-    conn.execute("""
-        INSERT INTO user_decisions (user_id, target_user_id, decision) VALUES (?, ?, ?)
-        ON CONFLICT(user_id, target_user_id) DO UPDATE SET
-            decision = excluded.decision, decided_at = datetime('now')
-    """, (user_id, target_id, decision))
-    conn.commit()
-    mutual = False
-    if decision == "accept":
-        mutual = conn.execute("""
-            SELECT 1 FROM user_decisions WHERE user_id=? AND target_user_id=? AND decision='accept'
-        """, (target_id, user_id)).fetchone() is not None
+    with conn.cursor() as cur:
+        cur.execute("SELECT id FROM users WHERE username = %s", (username,))
+        user_row = cur.fetchone()
+        cur.execute("SELECT id FROM users WHERE username = %s", (target_username,))
+        target_row = cur.fetchone()
+        if user_row is None or target_row is None:
+            conn.close()
+            return {"mutual_match": False, "error": "Kullanici bulunamadi"}
+        user_id, target_id = user_row["id"], target_row["id"]
+        cur.execute("""
+            INSERT INTO user_decisions (user_id, target_user_id, decision) VALUES (%s, %s, %s)
+            ON CONFLICT (user_id, target_user_id) DO UPDATE SET
+                decision = EXCLUDED.decision, decided_at = NOW()
+        """, (user_id, target_id, decision))
+        conn.commit()
+        mutual = False
+        if decision == "accept":
+            cur.execute("""
+                SELECT 1 FROM user_decisions
+                WHERE user_id = %s AND target_user_id = %s AND decision = 'accept'
+            """, (target_id, user_id))
+            mutual = cur.fetchone() is not None
     conn.close()
     return {"mutual_match": mutual}
 
 
 def get_mutual_matches(username):
     conn = _db()
-    user_row = conn.execute("SELECT id FROM users WHERE username=?", (username,)).fetchone()
-    if user_row is None:
-        conn.close()
-        return []
-    user_id = user_row["id"]
-    rows = conn.execute("""
-        SELECT u.username, COALESCE(s.score, 0.0) AS score
-        FROM user_decisions d1
-        JOIN user_decisions d2
-            ON d2.user_id = d1.target_user_id AND d2.target_user_id = d1.user_id AND d2.decision = 'accept'
-        JOIN users u ON u.id = d1.target_user_id
-        LEFT JOIN user_match_scores s ON (
-            (s.user_a_id = d1.user_id AND s.user_b_id = d1.target_user_id) OR
-            (s.user_a_id = d1.target_user_id AND s.user_b_id = d1.user_id)
-        )
-        WHERE d1.user_id = ? AND d1.decision = 'accept'
-        ORDER BY score DESC
-    """, (user_id,)).fetchall()
+    with conn.cursor() as cur:
+        cur.execute("SELECT id FROM users WHERE username = %s", (username,))
+        user_row = cur.fetchone()
+        if user_row is None:
+            conn.close()
+            return []
+        user_id = user_row["id"]
+        cur.execute("""
+            SELECT u.username, COALESCE(s.score, 0.0) AS score
+            FROM user_decisions d1
+            JOIN user_decisions d2
+                ON d2.user_id = d1.target_user_id
+               AND d2.target_user_id = d1.user_id
+               AND d2.decision = 'accept'
+            JOIN users u ON u.id = d1.target_user_id
+            LEFT JOIN user_match_scores s ON (
+                (s.user_a_id = d1.user_id AND s.user_b_id = d1.target_user_id) OR
+                (s.user_a_id = d1.target_user_id AND s.user_b_id = d1.user_id)
+            )
+            WHERE d1.user_id = %s AND d1.decision = 'accept'
+            ORDER BY score DESC
+        """, (user_id,))
+        rows = cur.fetchall()
     conn.close()
     return [{"username": r["username"], "score": r["score"]} for r in rows]

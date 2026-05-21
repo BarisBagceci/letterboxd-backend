@@ -56,11 +56,19 @@ class DecideRequest(BaseModel):
 
 
 def _scrape_job(username: str):
+    import traceback
     try:
-        get_user_profile(username)
+        print(f"[SCRAPE] {username} basliyor...")
+        profile = get_user_profile(username)
+        if profile:
+            print(f"[SCRAPE] {username} tamamlandi: {len(profile['watched_films'])} film")
+        else:
+            print(f"[SCRAPE] {username} profil None döndü (Letterboxd bulunamadi?)")
         with _jobs_lock:
             _jobs[username] = "done"
-    except Exception:
+    except Exception as e:
+        print(f"[SCRAPE ERROR] {username}: {e}")
+        traceback.print_exc()
         with _jobs_lock:
             _jobs[username] = "error"
 

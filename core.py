@@ -37,7 +37,7 @@ def init_db():
                 genres           TEXT DEFAULT '[]',
                 keywords         TEXT DEFAULT '[]',
                 directors        TEXT DEFAULT '[]',
-                cast             TEXT DEFAULT '[]',
+                "cast"           TEXT DEFAULT '[]',
                 fetched_at       TIMESTAMP DEFAULT NOW()
             )
         """)
@@ -108,7 +108,7 @@ def _db_save_film(letterboxd_title, data):
     conn = _db()
     with conn.cursor() as cur:
         cur.execute("""
-            INSERT INTO films (letterboxd_title, tmdb_title, media_type, genres, keywords, directors, cast)
+            INSERT INTO films (letterboxd_title, tmdb_title, media_type, genres, keywords, directors, "cast")
             VALUES (%s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (letterboxd_title) DO UPDATE SET
                 tmdb_title = EXCLUDED.tmdb_title,
@@ -116,7 +116,7 @@ def _db_save_film(letterboxd_title, data):
                 genres     = EXCLUDED.genres,
                 keywords   = EXCLUDED.keywords,
                 directors  = EXCLUDED.directors,
-                cast       = EXCLUDED.cast,
+                "cast"     = EXCLUDED."cast",
                 fetched_at = NOW()
         """, (
             letterboxd_title, data["title"], data["type"].lower(),
@@ -165,7 +165,7 @@ def _load_profile_from_db(username):
         """, (user_id,))
         liked_rows = cur.fetchall()
         cur.execute("""
-            SELECT f.letterboxd_title, f.genres, f.keywords, f.directors, f.cast, uw.rating
+            SELECT f.letterboxd_title, f.genres, f.keywords, f.directors, f."cast", uw.rating
             FROM user_watched_films uw JOIN films f ON f.id = uw.film_id WHERE uw.user_id = %s
         """, (user_id,))
         watched_rows = cur.fetchall()
@@ -203,7 +203,7 @@ def _save_profile_to_db(profile):
             film_id = _db_ensure_film_row(cur, movie["title"])
             if movie["genres"] or movie["directors"] or movie["cast"]:
                 cur.execute(
-                    "UPDATE films SET genres=%s, keywords=%s, directors=%s, cast=%s WHERE id=%s",
+                    "UPDATE films SET genres=%s, keywords=%s, directors=%s, \"cast\"=%s WHERE id=%s",
                     (
                         json.dumps(movie["genres"]), json.dumps(movie["keywords"]),
                         json.dumps(movie["directors"]), json.dumps(movie["cast"]), film_id,
@@ -607,7 +607,7 @@ def _delta_sync(username, profile_db):
             film_id = _db_ensure_film_row(cur, title)
             if tmdb:
                 cur.execute(
-                    "UPDATE films SET genres=%s, keywords=%s, directors=%s, cast=%s WHERE id=%s",
+                    "UPDATE films SET genres=%s, keywords=%s, directors=%s, \"cast\"=%s WHERE id=%s",
                     (json.dumps(tmdb["genres"]), json.dumps(tmdb["keywords"]),
                      json.dumps(tmdb["directors"]), json.dumps(tmdb["cast"]), film_id),
                 )

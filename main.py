@@ -109,7 +109,8 @@ async def login(body: LoginRequest, background_tasks: BackgroundTasks):
 async def me_status(username: str = Depends(get_current_user)):
     """Scraping durumu ve profil özeti. status: pending | ready | error"""
     profile = _load_profile_from_db(username)
-    job_status = "ready" if profile is not None else _jobs.get(username, "pending")
+    has_films = profile is not None and len(profile["watched_films"]) > 0
+    job_status = "ready" if has_films else _jobs.get(username, "pending")
     return {
         "username":      username,
         "status":        job_status,
